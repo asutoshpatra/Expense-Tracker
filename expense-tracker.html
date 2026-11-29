@@ -3986,6 +3986,30 @@ function spendingParts(e) {
   return spendingPartsRaw(e);
 }
 
+// The categories an expense's spending lands in. A spread bill reports the
+// categories of its slices even though it adds nothing to its own month's
+// total, so filtering a drill-down by category still finds it. An off-budget
+// payment reports none: it was deliberately left out of every category.
+function spendingCats(e) {
+  if (isOffBudget(e)) return [];
+  const parts = isSpread(e) ? spendingPartsRaw(e) : spendingParts(e);
+  return [...new Set(parts.map(part => part.category))];
+}
+
+// What a record actually put into the month on screen, in the base currency.
+// A spread bill contributes one month's slice however large the payment was,
+// which is how a row can honestly say $207.12 left the account in November
+// and $17.26 of it belongs to November.
+function countedThisMonth(e) {
+  const cur = e.currency || 'USD';
+  if (isOffBudget(e)) return 0;
+  if (isSpread(e)) {
+    const n = spreadMonths(e) || 1;
+    return spendingPartsRaw(e).reduce((t, part) => t + toBase(part.amount, cur), 0) / n;
+  }
+  return spendingParts(e).reduce((t, part) => t + toBase(part.amount, cur), 0);
+}
+
 // A slice counted in a month but shown nowhere in it is the worst of both:
 // the total says one thing and the list cannot account for it. So every month
 // a spread bill covers lists its share, pointing back at the bill itself.
@@ -4008,13 +4032,19 @@ function spreadRowsFor(monthKey) {
     const idx = keys.indexOf(monthKey);
     if (idx < 0) return;
     if (monthKey === (e.date || '').slice(0, 7)) return;   // its own month shows the real row
-    const share = (Number(effectiveAmount(e)) || 0) / n;
+    // Sliced off the very parts the month's totals added, not off the raw
+    // amount: a bill with a recoverable part counts for less than it cost, and
+    // a row showing more than the total counted is its own kind of lie.
+    const slices = spendingPartsRaw(e);
+    const sliceTotal = slices.reduce((t, part) => t + part.amount, 0);
+    if (Math.abs(sliceTotal) < 0.0005) return;
     // Dated the same day of the month as the original, so it sorts sensibly
     const day = (e.date || '').slice(8, 10) || '01';
     rows.push({
       id: e.id, sourceMonth: mk, virtual: true,
       name: e.name, category: e.category, currency: e.currency || 'USD',
-      amount: share, date: `${monthKey}-${day}`,
+      cats: [...new Set(slices.map(part => part.category))],
+      amount: sliceTotal / n, date: `${monthKey}-${day}`,
       part: idx + 1, of: n, paidOn: e.date || '', fullAmount: Number(e.amount) || 0
     });
   }));
@@ -5045,6 +5075,11 @@ function renderHero() {
 
 function renderDashboard() {
   const exp = getExpenses(curMonth);
+  // Slices of bills paid in other months. The totals below already count them,
+  // so the counts and the Recent list have to as well — a card reading
+  // $17.26 above "0 transactions" is a figure refusing to say where it came
+  // from, which is the very thing the carried-in rows exist to prevent.
+  const carried = spreadRowsFor(curMonth);
   const T = totals(curMonth);        // converted — used for shares/percentages
   const TC = totalsByCur(curMonth);  // per-currency — used for the amounts shown
   const grand = T.grand;
@@ -5054,7 +5089,11 @@ function renderDashboard() {
   renderCCAlerts();
   const customCats = customEntries(T);
   const plural = (n, w) => n + ' ' + w + (n !== 1 ? 's' : '');
-  const catCount = k => exp.filter(e => spendingParts(e).some(p => p.category === k)).length;
+  // spendingCats, not spendingParts: in the month a spread bill was paid it
+  // adds nothing to its own total, yet its slice is counted there, and a card
+  // reading $17.26 above "0 items" would be the same silence all over again.
+  const catCount = k => exp.filter(e => spendingCats(e).includes(k)).length
+                      + carried.filter(r => (r.cats || []).includes(k)).length;
   // Payments deliberately kept out of the month. Shown under the total rather
   // than dropped: a tuition bill that left no trace anywhere would be worse
   // than one that skewed the figure.
@@ -5066,9 +5105,14 @@ function renderDashboard() {
         Object.entries(offB).map(([c, v]) => fmtCurrency(v, c)).join(' · ')
       } kept out</div>`
     : '';
+  const carriedLine = carried.length
+    ? `<div style="font-size:11px;color:var(--fixed);margin-top:4px;line-height:1.45"
+            title="A share of a bill paid in another month, spread across the months it covers">+ ${
+        carried.length} carried in</div>`
+    : '';
   const catClick = k => `openDrillSpent('${String(k).replace(/'/g, "\\'")}')`;
   const allCards = [
-    { icon:'💳', bg:'', label:'Total Spent', color:'',               tint:'#f0b429', cur:TC.grand,    sub:plural(exp.length - offCount, 'transaction') + offLine, click:'openDrillSpent()' },
+    { icon:'💳', bg:'', label:'Total Spent', color:'',               tint:'#f0b429', cur:TC.grand,    sub:plural(exp.length - offCount, 'transaction') + carriedLine + offLine, click:'openDrillSpent()' },
     { icon:'🏠', bg:'', label:'Fixed',       color:'var(--fixed)',   tint:'#5aa9ff', cur:TC.fixed,    sub:plural(catCount('fixed'), 'item'), click:catClick('fixed') },
     { icon:'🛒', bg:'', label:'Grocery',     color:'var(--grocery)', tint:'#2dd4a7', cur:TC.grocery,  sub:plural(catCount('grocery'), 'item'), click:catClick('grocery') },
     { icon:'🎯', bg:'', label:'Personal',    color:'var(--personal)',tint:'#b98bff', cur:TC.personal, sub:plural(catCount('personal'), 'item'), click:catClick('personal') },
@@ -5137,11 +5181,16 @@ function renderDashboard() {
 
   renderInsights();
 
-  // Recent (last 6, newest first)
-  const recent = [...exp].reverse().slice(0,6);
+  // Recent (last 6, newest first). Carried-in slices take their place by date
+  // rather than being tacked on the end: they are part of what this month
+  // cost, and a list that left them out would disagree with the total above it.
+  const recent = [...exp, ...carried]
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+    .slice(0, 6);
   document.getElementById('recent-tbody').innerHTML = recent.length
-    ? recent.map(e=>`<tr>
-        <td><strong>${e.name}</strong></td>
+    ? recent.map(e=>`<tr${e.virtual ? ' style="background:rgba(91,155,248,.05)"' : ''}>
+        <td><strong>${e.name}</strong>${e.virtual
+          ? `<div class="exp-note" style="color:var(--fixed)">🗓️ Part ${e.part} of ${e.of}</div>` : ''}</td>
         <td><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
         <td style="text-align:right"><strong>${fmtCurrency(e.amount, e.currency||'USD')}</strong></td>
       </tr>`).join('')
@@ -11588,9 +11637,22 @@ function closeDrill() { document.getElementById('drill-modal').classList.remove(
 function drillExpenseRows(exps) {
   if (!exps.length) return '<div style="text-align:center;color:var(--text2);padding:24px;font-size:13px">No records this month.</div>';
   return '<div style="border:1px solid var(--border);border-radius:12px;overflow:hidden">' + exps.map(e => {
-    const eff = effectiveAmountBase(e);
+    if (e.virtual) return `<div class="split-entry" style="display:flex;align-items:center;gap:10px;padding:11px 14px;background:rgba(91,155,248,.05)">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13.5px;font-weight:600">${esc(e.name)}</div>
+        <div style="font-size:11px;color:var(--fixed);margin-top:2px">🗓️ Part ${e.part} of ${e.of} · ${
+          fmtCurrency(e.fullAmount, e.currency)} paid ${fmtDate(e.paidOn)}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        <div style="font-size:13.5px;font-weight:800">${fmtCurrency(e.amount, e.currency)}</div>
+      </div>
+    </div>`;
+    // What it put into this month, not what it cost: otherwise a spread bill
+    // shows its full payment in a list whose stated total counts a twelfth.
+    const eff = countedThisMonth(e);
     const differs = Math.abs(toBase(e.amount, e.currency || 'USD') - eff) > 0.005 || (e.currency || 'USD') !== baseCur();
     const bits = [];
+    if (isSpread(e)) bits.push(`spread over ${spreadMonths(e)} months`);
     if (e.split?.friends?.length) bits.push('split — only your share counted');
     if (expenseSources(e).some(s => s.id.startsWith('friend_'))) bits.push('friend paid');
     if (isMultiPay(e)) bits.push('split payment ' + sourcesLabel(e, ' '));
@@ -11609,8 +11671,16 @@ function drillExpenseRows(exps) {
 }
 
 function openDrillSpent(cat) {
-  const exps = getExpenses(curMonth).filter(e => !cat || e.category === cat);
-  const total = exps.reduce((s, e) => s + effectiveAmountBase(e), 0);
+  // Built from the same two sources the card above it was: the month's own
+  // records, and the slices carried in from bills paid elsewhere. The total is
+  // read straight off totals() rather than added up again here, so the
+  // drill-down and the card that opened it cannot drift apart. Off-budget
+  // payments stay out, because the card does not count them either.
+  const exps = getExpenses(curMonth)
+    .filter(e => !isOffBudget(e) && (!cat || spendingCats(e).includes(cat)))
+    .concat(spreadRowsFor(curMonth).filter(r => !cat || (r.cats || []).includes(cat)));
+  const T = totals(curMonth);
+  const total = cat ? (Number(T[cat]) || 0) : T.grand;
   const body = drillExpenseRows(exps) +
     `<div style="display:flex;justify-content:space-between;font-weight:800;font-size:14px;padding:12px 4px 0">
       <span>Total counted (${baseCur()})</span><span>${fmt(total)}</span>
@@ -15400,8 +15470,13 @@ let __appSig = null;
 //  than eval: the text comes off the network, and nothing off the network should
 //  ever be executed, even from your own origin.
 // ══════════════════════════════════════════════════
-const APP_VERSION = '5.4';
+const APP_VERSION = '5.5';
 const CHANGELOG = /* CHANGELOG_JSON */ [
+  { "v": "5.5", "date": "2026-11-28", "notes": [
+      "The Dashboard now shows the months a spread bill reaches, instead of a total with nothing behind it \u2014 the count, the Recent list and the card drill-downs all include the carried-in share",
+      "Tapping a card shows the same figure the card does, worked out once rather than twice, so the two can no longer disagree",
+      "College fees and anything else kept out of the month no longer turn up inside a card's breakdown"
+  ]},
   { "v": "5.4", "date": "2026-11-28", "notes": [
       "The Expenses list fits a phone again — the amount was off the right edge, so you had to scroll sideways to see what anything cost",
       "The category now sits under the description on a phone instead of taking a column, and long notes wrap instead of stretching the table"
