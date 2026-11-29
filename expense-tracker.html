@@ -3969,6 +3969,41 @@ function spendingParts(e) {
   return spendingPartsRaw(e);
 }
 
+// A slice counted in a month but shown nowhere in it is the worst of both:
+// the total says one thing and the list cannot account for it. So every month
+// a spread bill covers lists its share, pointing back at the bill itself.
+// Built on the fly, never stored, so editing the original is the only way to
+// change them and they cannot drift out of step with it.
+// The one real record lives in the month the money left, which may not be the
+// month you are looking at, so go there before opening it.
+function openSpreadSource(monthKey, id) {
+  curMonth = monthKey;
+  renderCurrent();
+  setTimeout(() => openEdit(id), 120);
+}
+
+function spreadRowsFor(monthKey) {
+  const rows = [];
+  Object.entries(DB.months || {}).forEach(([mk, exps]) => (exps || []).forEach(e => {
+    const n = spreadMonths(e);
+    if (!n || isOffBudget(e)) return;
+    const keys = spreadMonthKeys(e, mk);
+    const idx = keys.indexOf(monthKey);
+    if (idx < 0) return;
+    if (monthKey === (e.date || '').slice(0, 7)) return;   // its own month shows the real row
+    const share = (Number(effectiveAmount(e)) || 0) / n;
+    // Dated the same day of the month as the original, so it sorts sensibly
+    const day = (e.date || '').slice(8, 10) || '01';
+    rows.push({
+      id: e.id, sourceMonth: mk, virtual: true,
+      name: e.name, category: e.category, currency: e.currency || 'USD',
+      amount: share, date: `${monthKey}-${day}`,
+      part: idx + 1, of: n, paidOn: e.date || '', fullAmount: Number(e.amount) || 0
+    });
+  }));
+  return rows;
+}
+
 // Each spread expense's slice for one month, wherever that expense is filed
 function spreadPartsFor(monthKey) {
   const rows = [];
@@ -5109,7 +5144,7 @@ function sortExpenses(key) {
 
 function renderExpenses() {
   refreshFilterOpts();
-  let exp = getExpenses(curMonth);
+  let exp = getExpenses(curMonth).concat(spreadRowsFor(curMonth));
   const q    = (document.getElementById('search-input')?.value||'').toLowerCase();
   const filt = document.getElementById('filter-cat')?.value||'all';
 
@@ -5137,10 +5172,33 @@ function renderExpenses() {
     if (el) el.textContent = expSort.key === k ? (expSort.dir === 'asc' ? '▲' : '▼') : '';
   });
 
-  document.getElementById('exp-count').textContent = exp.length + ' transactions';
+  const nVirtual = exp.filter(r => r.virtual).length;
+  document.getElementById('exp-count').textContent =
+    (exp.length - nVirtual) + ' transactions' +
+    (nVirtual ? ` \u00b7 ${nVirtual} carried in` : '');
 
   document.getElementById('exp-tbody').innerHTML = exp.length
     ? exp.map(e => {
+        if (e.virtual) {
+          // A share of a bill paid in another month. Read-only here on purpose:
+          // there is one real record, and it lives where the money left.
+          return `<tr style="background:rgba(91,155,248,.05)">
+            <td>
+              <strong style="font-weight:600">${esc(e.name)}</strong>
+              <div class="exp-note" style="color:var(--fixed)">\u{1F5D3}\u{FE0F} Part ${e.part} of ${e.of} \u00b7
+                ${fmtCurrency(e.fullAmount, e.currency)} paid ${fmtDate(e.paidOn)}</div>
+            </td>
+            <td><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
+            <td class="hide-mobile" style="color:var(--text2);font-size:13px">${fmtDate(e.date)}</td>
+            <td style="text-align:right"><strong>${fmtCurrency(e.amount, e.currency)}</strong></td>
+            <td>
+              <div class="action-btns">
+                <button class="icon-btn" onclick="openSpreadSource('${esc(e.sourceMonth)}',${e.id})"
+                        title="Open the bill this comes from">\u2197</button>
+              </div>
+            </td>
+          </tr>`;
+        }
         const friendSrc = e.source?.startsWith('friend_') ? getFriends().find(f => 'friend_'+f.id === e.source) : null;
         return `<tr>
         <td>
@@ -15323,8 +15381,13 @@ let __appSig = null;
 //  than eval: the text comes off the network, and nothing off the network should
 //  ever be executed, even from your own origin.
 // ══════════════════════════════════════════════════
-const APP_VERSION = '5.2';
+const APP_VERSION = '5.3';
 const CHANGELOG = /* CHANGELOG_JSON */ [
+  { "v": "5.3", "date": "2026-11-28", "notes": [
+      "A bill spread over several months now appears in each of those months, as “Part 3 of 12”, rather than only quietly affecting the total",
+      "Those lines point back at the bill they came from — open it from any month and edit it once",
+      "Change the span and every month updates, because the lines are worked out rather than stored"
+  ]},
   { "v": "5.2", "date": "2026-11-28", "notes": [
       "Sync no longer drops a change made while an earlier one is still uploading — that is why edits sometimes did not reach your other devices",
       "A failed upload is retried when you are back online or return to the app, instead of being forgotten",
