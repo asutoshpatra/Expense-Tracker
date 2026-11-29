@@ -1214,6 +1214,15 @@
                             <input type="checkbox" id="il-offbudget">
                             Keep out of monthly spending
                         </label>
+                        <label class="form-label" style="margin-top:10px">Covers how long?</label>
+                        <select class="form-input" id="il-spread" style="padding:6px 8px;font-size:12.5px" onchange="onSpreadChange('il')">
+                            <option value="1">Just this month</option>
+                            <option value="3">3 months</option>
+                            <option value="6">6 months</option>
+                            <option value="12">A year — 12 months</option>
+                            <option value="24">2 years — 24 months</option>
+                        </select>
+                        <div id="il-spread-note" style="font-size:11px;color:var(--text2);line-height:1.5;margin-top:4px"></div>
                     </div>
                 </div>
                 <div class="split-section" id="il-partsplit-section" style="margin-bottom:10px">
@@ -2335,6 +2344,17 @@
         <div class="form-group">
             <label class="form-label">Date <span style="color:var(--text2);text-transform:none;font-size:11px">(optional)</span></label>
             <input class="form-input" type="date" id="exp-date">
+        </div>
+        <div class="form-group">
+            <label class="form-label">Covers how long? <span style="color:var(--text2);text-transform:none;font-size:11px">(optional)</span></label>
+            <select class="form-input" id="exp-spread" onchange="onSpreadChange('exp')">
+                <option value="1">Just this month</option>
+                <option value="3">3 months</option>
+                <option value="6">6 months</option>
+                <option value="12">A year — 12 months</option>
+                <option value="24">2 years — 24 months</option>
+            </select>
+            <div id="exp-spread-note" style="font-size:11.5px;color:var(--text2);line-height:1.6;margin-top:6px"></div>
         </div>
         <div class="form-group">
             <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer">
@@ -3890,8 +3910,48 @@ function hasRecoverable(e) { return expenseParts(e).some(p => p.recoverable); }
 // still show in the list and the ledger; they just do not count as spending.
 function isOffBudget(e) { return !!(e && e.offBudget); }
 
-function spendingParts(e) {
-  if (isOffBudget(e)) return [];
+// Says what it will actually do, with the real numbers, before you commit to it
+function onSpreadChange(prefix) {
+  const n = parseInt(document.getElementById(prefix + '-spread')?.value) || 1;
+  const note = document.getElementById(prefix + '-spread-note');
+  if (!note) return;
+  const amt = parseFloat(document.getElementById(prefix + '-amount')?.value) || 0;
+  const cur = document.getElementById(prefix + '-currency')?.value || 'USD';
+  if (n <= 1) { note.textContent = 'Counts as spending in the month it is dated.'; return; }
+  note.innerHTML = amt > 0
+    ? `The full ${fmtCurrency(amt, cur)} leaves your account on the date above, but counts as ` +
+      `<strong>${fmtCurrency(amt / n, cur)} a month</strong> for ${n} months \u2014 so neither this month nor the rest are misleading.`
+    : `Counts as a ${n}th of the amount in each of ${n} months. The money still leaves in full on the date above.`;
+}
+
+// An annual plan paid in one go is not one month's spending. The money really
+// did leave in that month, so the account is debited in full on the day — but
+// charging the whole year to one month makes that month look wild and the
+// eleven after it look cheap, and a budget cannot survive either.
+//
+// So: spread it. The expense keeps its own date and its own debit, and the
+// spending is attributed in equal slices to the months it actually covers.
+function spreadMonths(e) {
+  const n = Math.round(Number(e && e.spread && e.spread.months) || 0);
+  return n > 1 ? n : 0;                       // 1 or 0 means "not spread"
+}
+function isSpread(e) { return spreadMonths(e) > 0; }
+
+// The months a spread expense covers, starting with its own
+function spreadMonthKeys(e, fallbackKey) {
+  const n = spreadMonths(e);
+  if (!n) return [];
+  let k = (e.date || '').slice(0, 7) || fallbackKey;
+  const out = [];
+  for (let i = 0; i < n; i++) { out.push(k); k = addMonthsISO(k + '-01', 1).slice(0, 7); }
+  return out;
+}
+
+// The parts as they would count if the expense were not spread or off-budget.
+// Kept separate so the spread collector can take a slice of the same figures
+// the normal path would have used, rather than a second calculation that could
+// drift from it.
+function spendingPartsRaw(e) {
   const parts = expenseParts(e).filter(p => !p.recoverable && p.category);
   const gross = parts.reduce((s, p) => s + p.amount, 0);
   if (!parts.length || gross <= 0) return [];
@@ -3900,6 +3960,27 @@ function spendingParts(e) {
   if (mine >= gross - 0.005) return parts;
   const scale = mine / gross;
   return parts.map(p => ({ ...p, amount: p.amount * scale }));
+}
+
+function spendingParts(e) {
+  // Both of these take the expense out of its own month's total: off-budget
+  // for good, spread because the slices are added by the month collector below.
+  if (isOffBudget(e) || isSpread(e)) return [];
+  return spendingPartsRaw(e);
+}
+
+// Each spread expense's slice for one month, wherever that expense is filed
+function spreadPartsFor(monthKey) {
+  const rows = [];
+  Object.entries(DB.months || {}).forEach(([mk, exps]) => (exps || []).forEach(e => {
+    const n = spreadMonths(e);
+    if (!n || isOffBudget(e)) return;
+    if (!spreadMonthKeys(e, mk).includes(monthKey)) return;
+    spendingPartsRaw(e).forEach(part => {
+      rows.push({ category: part.category, amount: part.amount / n, currency: e.currency || 'USD' });
+    });
+  }));
+  return rows;
 }
 
 // What one month's off-budget payments came to, per currency. Kept out of the
@@ -3983,6 +4064,9 @@ function totals(key) {
       out[p.category] = (out[p.category] || 0) + toBase(p.amount, cur);
     });
   });
+  spreadPartsFor(key).forEach(p => {
+    out[p.category] = (out[p.category] || 0) + toBase(p.amount, p.currency);
+  });
   out.grand = Object.entries(out).reduce((s,[,v]) => s+v, 0);
   return out;
 }
@@ -3997,6 +4081,11 @@ function totalsByCur(key) {
       out[p.category][c] = (out[p.category][c] || 0) + p.amount;
       out.grand[c] = (out.grand[c] || 0) + p.amount;
     });
+  });
+  spreadPartsFor(key).forEach(p => {
+    if (!out[p.category]) out[p.category] = {};
+    out[p.category][p.currency] = (out[p.category][p.currency] || 0) + p.amount;
+    out.grand[p.currency] = (out.grand[p.currency] || 0) + p.amount;
   });
   return out;
 }
@@ -5066,6 +5155,7 @@ function renderExpenses() {
           ${e.pending ? `<div class="exp-note" style="color:var(--accent)">⏳ Scheduled — deducts ${fmtDate(e.date)}</div>` : ''}
           ${e.refund ? `<div class="exp-note" style="color:var(--grocery)">↩️ Refund — reduces ${cap(e.category)} for this month</div>` : ''}
           ${isOffBudget(e) ? `<div class="exp-note" style="color:var(--personal)">🚫 Kept out of monthly spending</div>` : ''}
+          ${isSpread(e) ? `<div class="exp-note" style="color:var(--fixed)">🗓️ Spread over ${spreadMonths(e)} months — ${fmtCurrency((Number(effectiveAmount(e))||0)/spreadMonths(e), e.currency||'USD')} a month</div>` : ''}
         </td>
         <td><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
         <td class="hide-mobile" style="color:var(--text2);font-size:13px">${fmtDate(e.date)}</td>
@@ -5380,6 +5470,9 @@ function resetInlineForm() {
   document.getElementById('il-note').value    = '';
   const ilOff = document.getElementById('il-offbudget');
   if (ilOff) ilOff.checked = false;
+  const ilSpread = document.getElementById('il-spread');
+  if (ilSpread) ilSpread.value = '1';
+  onSpreadChange('il');
   const ilSrc = document.getElementById('il-source');
   if (ilSrc) ilSrc.innerHTML = buildSourceHTML();
   populateCurrencySelect('il-currency', 'USD');
@@ -5418,6 +5511,9 @@ function openInlineEdit(id) {
   document.getElementById('il-note').value    = e.note || '';
   const ilOffE = document.getElementById('il-offbudget');
   if (ilOffE) ilOffE.checked = isOffBudget(e);
+  const ilSpreadE = document.getElementById('il-spread');
+  if (ilSpreadE) ilSpreadE.value = String(spreadMonths(e) || 1);
+  onSpreadChange('il');
   document.getElementById('il-cancel').style.display = '';
   const ilSrc = document.getElementById('il-source');
   if (ilSrc) ilSrc.innerHTML = buildSourceHTML(isMultiPay(e) ? '' : (e.source || ''));
@@ -5436,6 +5532,7 @@ function saveInlineExpense() {
   const date   = document.getElementById('il-date').value || '';
   const note   = document.getElementById('il-note').value.trim();
   const offBudget = !!document.getElementById('il-offbudget')?.checked;
+  const spreadN = parseInt(document.getElementById('il-spread')?.value) || 1;
   const partList = readParts('il');
   const cat = partList ? partsCategory(partList) : getCatValue('il');
   if (!partList && (cat === '_custom' || !cat)) { toast('⚠️ Enter a custom category name'); return; }
@@ -5483,6 +5580,7 @@ function saveInlineExpense() {
         if (parts) updated.parts = carrySettled(old, parts); else delete updated.parts;
         if (!isPending) delete updated.pending;
         if (offBudget) updated.offBudget = true; else delete updated.offBudget;
+        if (spreadN > 1) updated.spread = { months: spreadN }; else delete updated.spread;
         if (fromMonth === targetMonth) DB.months[fromMonth][idx] = updated;
         else { DB.months[fromMonth].splice(idx, 1); DB.months[targetMonth].push(updated); }
         if (!isPending) applyExpenseSources(updated, false);
@@ -5494,6 +5592,7 @@ function saveInlineExpense() {
       const rec = { id: newId, name, amount, currency, category: cat, date, note, source, split: splitData,
                     ...(sources ? { sources } : {}), ...(parts ? { parts } : {}),
                     ...(offBudget ? { offBudget: true } : {}),
+                    ...(spreadN > 1 ? { spread: { months: spreadN } } : {}),
                     ...(isPending ? { pending: true } : {}) };
       DB.months[targetMonth].push(rec);
       if (!isPending) applyExpenseSources(rec, false);
@@ -5538,6 +5637,9 @@ function openAddModal() {
   document.getElementById('exp-note').value = '';
   const expOff = document.getElementById('exp-offbudget');
   if (expOff) expOff.checked = false;
+  const expSpread = document.getElementById('exp-spread');
+  if (expSpread) expSpread.value = '1';
+  onSpreadChange('exp');
   const expSrc = document.getElementById('exp-source');
   if (expSrc) expSrc.innerHTML = buildSourceHTML();
   populateCurrencySelect('exp-currency', 'USD');
@@ -5567,6 +5669,9 @@ function openEdit(id) {
   document.getElementById('exp-note').value = e.note || '';
   const expOffE = document.getElementById('exp-offbudget');
   if (expOffE) expOffE.checked = isOffBudget(e);
+  const expSpreadE = document.getElementById('exp-spread');
+  if (expSpreadE) expSpreadE.value = String(spreadMonths(e) || 1);
+  onSpreadChange('exp');
   const expSrc = document.getElementById('exp-source');
   if (expSrc) expSrc.innerHTML = buildSourceHTML(isMultiPay(e) ? '' : (e.source || ''));
   populateCurrencySelect('exp-currency', e.currency || 'USD');
@@ -5585,6 +5690,7 @@ function saveExpense() {
   const date   = document.getElementById('exp-date').value || '';
   const note   = document.getElementById('exp-note').value.trim();
   const offBudget = !!document.getElementById('exp-offbudget')?.checked;
+  const spreadN = parseInt(document.getElementById('exp-spread')?.value) || 1;
   if(!name || isNaN(amount) || amount<=0) { toast('⚠️ Fill in all fields'); return; }
   const partList = readParts('exp');
   const cat = partList ? partsCategory(partList) : getCatValue('exp');
@@ -5636,6 +5742,7 @@ function saveExpense() {
         if (parts) updated.parts = carrySettled(old, parts); else delete updated.parts;
         if (!isPending) delete updated.pending;
         if (offBudget) updated.offBudget = true; else delete updated.offBudget;
+        if (spreadN > 1) updated.spread = { months: spreadN }; else delete updated.spread;
         if (fromMonth === targetMonth) DB.months[fromMonth][idx] = updated;
         else { DB.months[fromMonth].splice(idx, 1); DB.months[targetMonth].push(updated); }
         if (!isPending) applyExpenseSources(updated, false);
@@ -5647,6 +5754,7 @@ function saveExpense() {
       const rec = { id: newId, name, amount, currency, category:cat, date, note, source, split: splitData,
                     ...(sources ? { sources } : {}), ...(parts ? { parts } : {}),
                     ...(offBudget ? { offBudget: true } : {}),
+                    ...(spreadN > 1 ? { spread: { months: spreadN } } : {}),
                     ...(isPending ? { pending: true } : {}) };
       DB.months[targetMonth].push(rec);
       if (!isPending) applyExpenseSources(rec, false);
@@ -14579,6 +14687,11 @@ processLoanRecurring();      // standing loan payments that fell due while away
 // correct behaviour anyway (nothing to push before sync is connected).
 var FB_DOC = localStorage.getItem('expiq_sync_doc') || 'shared';
 var fdb = null, fbUnsub = null, fbBusy = false;
+// A save that arrives mid-push used to be thrown away, and a push that failed
+// was never tried again. Both end the same way: the device holds data the cloud
+// has never seen, with nothing on screen saying so.
+var fbPending = false;   // a save landed while a push was in flight
+var fbDirty = false;     // the last push did not get through
 var fbAuth = null, syncUser = null, authReady = null;   // set up in the sign-in block below
 
 // Derived from the passphrase alone, so any device can find the document with
@@ -14740,8 +14853,14 @@ async function forgetSyncKey(id) {
 }
 
 async function pushToCloud(d, force) {
-  if (!fdb || !syncKey || (fbBusy && !force)) return;
+  if (!fdb || !syncKey) return;
+  // Busy: note that the state moved on and push again when this one lands,
+  // rather than dropping the change. Several saves during one push collapse
+  // into a single follow-up carrying the newest state, which is all the cloud
+  // needs — it stores the whole document, not a diff.
+  if (fbBusy && !force) { fbPending = true; return; }
   fbBusy = true; setSyncBadge('syncing');
+  let ok = false;
   try {
     const bytes = await encryptJSON(d, syncKey);
     await fdb.collection('expiq').doc(FB_DOC).set({
@@ -14750,10 +14869,26 @@ async function pushToCloud(d, force) {
       ts: d._ts || Date.now(),
       v: 2                                   // marks an encrypted payload
     });
+    ok = true; fbDirty = false;
     setSyncBadge('synced');
-  } catch (e) { setSyncBadge('offline'); }
+  } catch (e) {
+    fbDirty = true;
+    setSyncBadge('offline', 'Not saved to cloud');
+  }
   fbBusy = false;
+  if (fbPending) { fbPending = false; pushToCloud(DB); }   // always the latest
+  return ok;
 }
+
+// Anything still unsent gets another go the moment there is a connection, and
+// again when you come back to the app — a failed push used to be the end of it.
+function retryPushIfDirty() {
+  if (!fbDirty || !fdb || !syncKey || fbBusy) return;
+  if (!navigator.onLine) return;
+  pushToCloud(DB, true);
+}
+window.addEventListener('online', retryPushIfDirty);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) retryPushIfDirty(); });
 
 // Turns a stored doc into usable data, whichever format it's in
 async function readRemote(doc) {
@@ -15188,8 +15323,13 @@ let __appSig = null;
 //  than eval: the text comes off the network, and nothing off the network should
 //  ever be executed, even from your own origin.
 // ══════════════════════════════════════════════════
-const APP_VERSION = '5.1';
+const APP_VERSION = '5.2';
 const CHANGELOG = /* CHANGELOG_JSON */ [
+  { "v": "5.2", "date": "2026-11-28", "notes": [
+      "Sync no longer drops a change made while an earlier one is still uploading — that is why edits sometimes did not reach your other devices",
+      "A failed upload is retried when you are back online or return to the app, instead of being forgotten",
+      "An expense can now say how long it covers. A year's phone plan leaves your account in full on the day, but counts as a twelfth of it in each of the twelve months"
+  ]},
   { "v": "5.1", "date": "2026-11-13", "notes": [
       "The Investments page now says why live prices are not showing, and offers the button that fixes it, instead of doing nothing",
       "It also tells you when prices were last fetched, and disappears once they are current",
