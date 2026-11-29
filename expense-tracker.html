@@ -344,6 +344,7 @@
         .pin-hint { margin-top: 28px; font-size: 12px; color: var(--text2); text-align: center; }
 
         /* ── Expense note ── */
+        .cat-inline { display: none; }
         .exp-note { font-size: 11px; color: var(--text2); margin-top: 3px; font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 200px; }
 
         /* ── Scrollbar ── */
@@ -375,6 +376,22 @@
             .modal { border-radius: 24px 24px 0 0; max-width: 100%; }
             .form-row { grid-template-columns: 1fr; gap: 0; }
             .hide-mobile { display: none; }
+            /* The expenses table came to 474px of columns on a 375px screen, so
+               the Amount sat off the right edge and you had to scroll sideways
+               to see what anything cost. Three changes, together: the category
+               moves in under the description instead of holding a column, the
+               cells lose some padding, and the layout is fixed so a long note
+               wraps rather than stretching the table to fit on one line. */
+            .exp-table { table-layout: fixed; width: 100%; min-width: 0; }
+            .exp-table th, .exp-table td { padding-left: 8px; padding-right: 8px; }
+            .exp-table td:nth-child(4), .exp-table th:nth-child(4) { width: 94px; }
+            .exp-table td:nth-child(5), .exp-table th:nth-child(5) { width: 104px; }
+            .exp-table td:first-child { word-break: break-word; }
+            .exp-table .action-btns { gap: 2px; }
+            .exp-table .icon-btn { padding: 7px 5px; }
+            .cat-col { display: none; }
+            .cat-inline { display: inline-flex !important; margin-top: 4px; }
+            .exp-note { white-space: normal; overflow: visible; text-overflow: clip; max-width: 100%; }
             .toolbar { flex-direction: column; align-items: flex-start; }
             .search-bar { width: 100%; }
             input[type="text"].search { width: 100%; flex: 1; }
@@ -1287,10 +1304,10 @@
             </div>
 
             <div class="table-wrap">
-                <table>
+                <table class="exp-table">
                     <thead><tr>
                         <th class="sortable" onclick="sortExpenses('name')">Description <span class="sort-arrow" id="sort-name"></span></th>
-                        <th class="sortable" onclick="sortExpenses('category')">Category <span class="sort-arrow" id="sort-category"></span></th>
+                        <th class="sortable cat-col" onclick="sortExpenses('category')">Category <span class="sort-arrow" id="sort-category"></span></th>
                         <th class="sortable hide-mobile" onclick="sortExpenses('date')">Date <span class="sort-arrow" id="sort-date"></span></th>
                         <th class="sortable" style="text-align:right" onclick="sortExpenses('amount')">Amount <span class="sort-arrow" id="sort-amount"></span></th>
                         <th></th>
@@ -5185,10 +5202,11 @@ function renderExpenses() {
           return `<tr style="background:rgba(91,155,248,.05)">
             <td>
               <strong style="font-weight:600">${esc(e.name)}</strong>
+              <span class="badge cat-inline ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span>
               <div class="exp-note" style="color:var(--fixed)">\u{1F5D3}\u{FE0F} Part ${e.part} of ${e.of} \u00b7
                 ${fmtCurrency(e.fullAmount, e.currency)} paid ${fmtDate(e.paidOn)}</div>
             </td>
-            <td><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
+            <td class="cat-col"><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
             <td class="hide-mobile" style="color:var(--text2);font-size:13px">${fmtDate(e.date)}</td>
             <td style="text-align:right"><strong>${fmtCurrency(e.amount, e.currency)}</strong></td>
             <td>
@@ -5203,6 +5221,7 @@ function renderExpenses() {
         return `<tr>
         <td>
           <strong>${e.name}</strong>
+          <span class="badge cat-inline ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span>
           ${e.note ? `<div class="exp-note">💬 ${e.note}</div>` : ''}
           ${isMultiPart(e) ? `<div class="exp-note">🗂️ ${expenseParts(e).map(p =>
               `${esc(cap(p.category))} ${fmtCurrency(p.amount, e.currency||'USD')}${
@@ -5215,7 +5234,7 @@ function renderExpenses() {
           ${isOffBudget(e) ? `<div class="exp-note" style="color:var(--personal)">🚫 Kept out of monthly spending</div>` : ''}
           ${isSpread(e) ? `<div class="exp-note" style="color:var(--fixed)">🗓️ Spread over ${spreadMonths(e)} months — ${fmtCurrency((Number(effectiveAmount(e))||0)/spreadMonths(e), e.currency||'USD')} a month</div>` : ''}
         </td>
-        <td><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
+        <td class="cat-col"><span class="badge ${badgeCls(e.category)}">${icon(e.category)} ${cap(e.category)}</span></td>
         <td class="hide-mobile" style="color:var(--text2);font-size:13px">${fmtDate(e.date)}</td>
         <td style="text-align:right"><strong${e.amount < 0 ? ' style="color:var(--grocery)"' : ''}>${fmtCurrency(e.amount, e.currency||'USD')}</strong></td>
         <td>
@@ -15381,8 +15400,12 @@ let __appSig = null;
 //  than eval: the text comes off the network, and nothing off the network should
 //  ever be executed, even from your own origin.
 // ══════════════════════════════════════════════════
-const APP_VERSION = '5.3';
+const APP_VERSION = '5.4';
 const CHANGELOG = /* CHANGELOG_JSON */ [
+  { "v": "5.4", "date": "2026-11-28", "notes": [
+      "The Expenses list fits a phone again — the amount was off the right edge, so you had to scroll sideways to see what anything cost",
+      "The category now sits under the description on a phone instead of taking a column, and long notes wrap instead of stretching the table"
+  ]},
   { "v": "5.3", "date": "2026-11-28", "notes": [
       "A bill spread over several months now appears in each of those months, as “Part 3 of 12”, rather than only quietly affecting the total",
       "Those lines point back at the bill they came from — open it from any month and edit it once",
